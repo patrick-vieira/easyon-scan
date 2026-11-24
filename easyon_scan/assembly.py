@@ -4,6 +4,7 @@ import base64
 import math
 import re
 from pathlib import Path
+from itertools import islice
 
 import ezdxf
 from ezdxf import path as dxfpath
@@ -20,13 +21,16 @@ def _provenance(entity):
                 dxftype=entity.dxftype())
 
 
-def _points(entity, factor):
+def _points(entity, factor, remaining, amplification=1.):
     kind = entity.dxftype()
     if kind == 'POINT':
         vertices = [entity.dxf.location]
     else:
-        vertices = dxfpath.make_path(entity).flattening(FLATTEN_MM / factor)
-    return [[float(v.x * factor), float(v.y * factor)] for v in vertices]
+        vertices = dxfpath.make_path(entity).flattening(FLATTEN_MM / (factor * max(amplification, 1e-12)))
+    vertices = list(islice(vertices, remaining + 1))
+    if len(vertices) > remaining:
+        raise ValueError('DXF vertex limit exceeded')
+    return [[float(v.x * factor), float(v.y * factor), float(v.z * factor)] for v in vertices]
 
 
 def _edges(ring, marks, panel_id, provenance):
@@ -34,7 +38,9 @@ def _edges(ring, marks, panel_id, provenance):
     distances = [0.]
     for a, b in zip(ring, ring[1:]):
         distances.append(distances[-1] + math.dist(a, b))
-    cuts = {0., line.length}
+    perimeter = distances[-1]
+    snap_tolerance = max(1e-12, 8 * math.ulp(perimeter))
+    cuts = {0., perimeter}
     for i in range(len(ring) - 1):
         prev, here, nxt = ring[i-1 if i else -2], ring[i], ring[i+1]
         u = [here[k]-prev[k] for k in (0, 1)]
@@ -42,11 +48,22 @@ def _edges(ring, marks, panel_id, provenance):
         norm = math.hypot(*u) * math.hypot(*v)
         if norm and math.degrees(math.acos(max(-1., min(1., sum(a*b for a,b in zip(u,v))/norm)))) >= CORNER_DEGREES:
             cuts.add(distances[i])
-    projected = [(line.project(Point(p)), kind) for p, kind in marks]
+    projected = []
+    anchors = list(distances)
+    for point, kind in marks:
+        position = min(perimeter, max(0., line.project(Point(point))))
+        nearest = min(anchors, key=lambda s: abs(s-position))
+        if abs(nearest-position) <= snap_tolerance:
+            position = nearest
+        else:
+            anchors.append(position)
+        projected.append((position, kind))
     cuts.update(s for s, _ in projected)
     # Insert projected notch vertices so edge indices refer to the output ring.
     positions = sorted(set(distances) | cuts)
-    vertices = [list(line.interpolate(s).coords[0]) for s in positions]
+    original_vertices = dict(zip(distances, ring))
+    vertices = [list(original_vertices[s]) if s in original_vertices
+                else list(line.interpolate(s).coords[0]) for s in positions]
     indices = {s: i for i, s in enumerate(positions)}
     cuts = sorted(cuts)
     edges = []
@@ -55,21 +72,35 @@ def _edges(ring, marks, panel_id, provenance):
             continue
         # A boundary notch belongs to the following edge, except at closure.
         notches = [dict(at_mm=s-start, kind=kind) for s, kind in projected
-                   if start <= s < end or (end == line.length and s == end)]
+                   if start <= s < end or (end == perimeter and s == end)]
         edges.append(dict(id=f'{panel_id}:e{len(edges)+1}', from_mm=start, to_mm=end,
                           length_mm=end-start, start_vertex=indices[start],
                           end_vertex=indices[end], notches=notches, provenance=provenance.copy()))
     return vertices, edges
 
 
-def dxf_to_assembly(path_or_bytes, *, size=None, assume_units=None, seam_allowance_mm=None):
+def dxf_to_assembly(path_or_bytes, *, size=None, assume_units=None, seam_allowance_mm=None,
+                    _raw_doc=None, _validated=False):
     """Read a DXF path or bytes; unitless inputs require explicit units.
 
     Curves flatten at 0.1 mm chord tolerance; turns >=30 degrees split edges.
     Offsets are hypotheses only and are rejected if empty or disconnected.
     """
-    raw = path_or_bytes if isinstance(path_or_bytes, bytes) else Path(path_or_bytes).read_bytes()
-    doc = ezdxf.decode_base64(base64.b64encode(raw))
+    from .dxf_adapter import read_dxf_geometry, bounded_dxf_bytes
+    raw = bounded_dxf_bytes(path_or_bytes)
+    # Apply the same bounded expansion and geometry checks as inspection.
+    if not _validated:
+        try:
+            read_dxf_geometry(raw, assume_units=assume_units, _raw_doc=_raw_doc,
+                              _validate_closed=False)
+        except ValueError as exc:
+            if str(exc).startswith("Ambiguous DXF units"):
+                raise ValueError("Unitless DXF ($INSUNITS=0): specify assume_units (mm, cm or in)") from exc
+            raise
+    try:
+        doc = _raw_doc or ezdxf.decode_base64(base64.b64encode(raw))
+    except Exception as exc:
+        raise ValueError("Invalid DXF") from exc
     code = int(doc.header.get('$INSUNITS', 0))
     if code == 0:
         assumed = {name: scale for name, scale in UNITS.values()}
@@ -84,10 +115,12 @@ def dxf_to_assembly(path_or_bytes, *, size=None, assume_units=None, seam_allowan
     if seam_allowance_mm is not None and (not math.isfinite(seam_allowance_mm) or seam_allowance_mm <= 0):
         raise ValueError('seam_allowance_mm must be finite and positive')
     records, annotations, labels = [], [], {}
+    vertex_count = 0
     notch_layers = {'NOTCH': 'notch', '4': 'v_slit', '80': 't',
                     '81': 'castle', '82': 'check', '83': 'u'}
 
     def collect(space, scope='model', matrix=None):
+        nonlocal vertex_count
         for entity in space:
             kind = entity.dxftype()
             if kind == 'INSERT':
@@ -106,11 +139,22 @@ def dxf_to_assembly(path_or_bytes, *, size=None, assume_units=None, seam_allowan
                 continue
             if kind not in ('LWPOLYLINE', 'POLYLINE', 'SPLINE', 'ARC', 'CIRCLE', 'LINE', 'POINT'):
                 continue
-            points = _points(entity, factor)
+            from .dxf_adapter import MAX_VERTICES
+            amplification = 1.
+            if matrix is not None:
+                amplification = math.sqrt(sum(v.x * v.x + v.y * v.y for v in
+                                              (matrix.transform_direction(axis) for axis in
+                                               ((1, 0, 0), (0, 1, 0), (0, 0, 1)))))
+            points = _points(entity, factor, MAX_VERTICES - vertex_count, amplification)
+            vertex_count += len(points)
             if matrix is not None:
                 # Block transformation is in source units, before metric scaling.
-                points = [[v.x*factor, v.y*factor] for v in
-                          matrix.transform_vertices([(x/factor,y/factor,0) for x,y in points])]
+                points = [[v.x*factor, v.y*factor, v.z*factor] for v in
+                          matrix.transform_vertices([(x/factor,y/factor,z/factor) for x,y,z in points])]
+            if any(not all(math.isfinite(c) for c in point) or abs(point[2]) > 1e-8
+                   for point in points):
+                raise ValueError('Invalid DXF: nonfinite or nonplanar geometry')
+            points = [point[:2] for point in points]
             if not points:
                 continue
             layer = entity.dxf.layer.upper()
